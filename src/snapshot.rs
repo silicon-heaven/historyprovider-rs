@@ -10,7 +10,7 @@ use shvrpc::journalentry::JournalEntry;
 use shvrpc::journalrw::{GetLog2Params, GetLog2Since, Log2Reader};
 use shvrpc::metamethod::AccessLevel;
 use shvrpc::rpc::{Glob, ShvRI};
-use shvrpc::rpcmessage::{RpcErrorCode, RpcErrorCodeKind};
+use shvrpc::rpcmessage::{RpcError, RpcErrorCode, RpcErrorCodeKind};
 use shvrpc::util::strip_prefix_path;
 use tokio::sync::Semaphore;
 
@@ -201,6 +201,11 @@ impl SnapshotPaths {
     }
 }
 
+fn rpc_error_is_method_not_found(error: &RpcError) -> bool {
+    matches!(error.code, RpcErrorCodeKind::RpcError(RpcErrorCode::MethodNotFound | RpcErrorCode::InvalidRequest)) ||
+    (matches!(error.code, RpcErrorCodeKind::RpcError(RpcErrorCode::MethodCallException)) && error.message.contains("doesn't exist"))
+}
+
 async fn fetch(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> Result<SnapshotEntries, String> {
     let response: Result<RpcValue, _> = RpcCall::new(&paths.snapshot, "getSnapshot")
         .exec(client_commands).await;
@@ -209,8 +214,7 @@ async fn fetch(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> 
             debug!("Fetched snapshot from {}:getSnapshot", paths.snapshot);
             return parse_snapshot(value)
         },
-        Err(err) if matches!(err.error(), CallRpcMethodErrorKind::RpcError(error)
-            if error.code == RpcErrorCodeKind::RpcError(RpcErrorCode::MethodNotFound)) => (),
+        Err(err) if matches!(err.error(), CallRpcMethodErrorKind::RpcError(error) if rpc_error_is_method_not_found(error)) => (),
         Err(err) => {
             debug!("Fetching snapshot from {}:getSnapshot failed: {}", paths.snapshot, err);
             return Err(err.to_string())
