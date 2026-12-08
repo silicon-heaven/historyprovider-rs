@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use log::debug;
 use shvclient::ClientCommandSender;
 use shvclient::clientapi::{CallRpcMethodErrorKind, RpcCall};
 use shvproto::{DateTime, RpcValue};
@@ -204,10 +205,16 @@ async fn fetch(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> 
     let response: Result<RpcValue, _> = RpcCall::new(&paths.snapshot, "getSnapshot")
         .exec(client_commands).await;
     match response {
-        Ok(value) => return parse_snapshot(value),
+        Ok(value) => {
+            debug!("Fetched snapshot from {}:getSnapshot", paths.snapshot);
+            return parse_snapshot(value)
+        },
         Err(err) if matches!(err.error(), CallRpcMethodErrorKind::RpcError(error)
             if error.code == RpcErrorCodeKind::RpcError(RpcErrorCode::MethodNotFound)) => (),
-        Err(err) => return Err(err.to_string()),
+        Err(err) => {
+            debug!("Fetching snapshot from {}:getSnapshot failed: {}", paths.snapshot, err);
+            return Err(err.to_string())
+        },
     }
 
     let params = GetLog2Params {
@@ -226,6 +233,7 @@ async fn fetch(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> 
     for entry in reader {
         insert(&mut entries, entry.map_err(|err| err.to_string())?);
     }
+    debug!("Fetched snapshot from {}:getLog", paths.snapshot);
     Ok(entries)
 }
 
