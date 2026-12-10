@@ -120,6 +120,7 @@ impl TestStep<SyncTaskTestState> for UseRecordsSite {
                     name: "lol".into(),
                     site_type: "Type".to_string(),
                     sub_hp: self.sub_hp.to_owned(),
+                    snapshot_source: crate::sites::SnapshotSource::Standard,
                 })
             ])),
             sub_hps: Arc::new(BTreeMap::from([

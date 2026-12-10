@@ -3,17 +3,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shvclient::ClientCommandSender;
-use shvclient::clientapi::{CallRpcMethodErrorKind, RpcCall};
+use shvclient::clientapi::RpcCall;
 use shvproto::{DateTime, RpcValue};
 use shvrpc::journalentry::JournalEntry;
 use shvrpc::journalrw::{GetLog2Params, GetLog2Since, Log2Reader};
 use shvrpc::metamethod::AccessLevel;
 use shvrpc::rpc::{Glob, ShvRI};
-use shvrpc::rpcmessage::{RpcErrorCode, RpcErrorCodeKind};
 use shvrpc::util::strip_prefix_path;
 use tokio::sync::Semaphore;
 
-use crate::sites::{ParsedNotification, SiteInfo, SubHpInfo};
+use crate::sites::{ParsedNotification, SiteInfo, SnapshotSource, SubHpInfo};
 
 pub(crate) type SnapshotEntries = BTreeMap<(String, String, String), JournalEntry>;
 
@@ -23,6 +22,64 @@ pub(crate) enum SiteSnapshot {
     Invalid,
     Initializing(SnapshotEntries),
     Ready(SnapshotEntries),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SnapshotFetchState {
+    Invalid,
+    Fetching,
+    Ready,
+}
+
+impl SnapshotFetchState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Fetching => "fetching",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+pub(crate) struct SnapshotFetchInfo {
+    pub(crate) state: SnapshotFetchState,
+    pub(crate) attempts: i64,
+    pub(crate) last_error: Option<String>,
+}
+
+impl Default for SnapshotFetchInfo {
+    fn default() -> Self {
+        Self {
+            state: SnapshotFetchState::Invalid,
+            attempts: 0,
+            last_error: None,
+        }
+    }
+}
+
+impl SnapshotFetchInfo {
+    pub(crate) fn begin_fetch(&mut self) {
+        self.state = SnapshotFetchState::Fetching;
+        self.attempts = 0;
+        self.last_error = None;
+    }
+
+    fn record_attempt(&mut self) {
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    fn record_error(&mut self, error: String) {
+        self.last_error = Some(error);
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.state = SnapshotFetchState::Invalid;
+    }
+
+    pub(crate) fn mark_ready(&mut self) {
+        self.state = SnapshotFetchState::Ready;
+        self.last_error = None;
+    }
 }
 
 impl SiteSnapshot {
@@ -147,13 +204,15 @@ pub(crate) fn notification_entry(notification: ParsedNotification, timestamp: Da
     }
 }
 
-fn parse_snapshot(value: RpcValue) -> Result<SnapshotEntries, String> {
+fn parse_snapshot(value: RpcValue, timestamp_if_missing: DateTime) -> Result<SnapshotEntries, String> {
     let rows = <Vec<RpcValue>>::try_from(value)?;
     let mut entries = SnapshotEntries::new();
     for row in rows {
         let row = shvproto::IMap::try_from(row)?;
-        let timestamp = row.get(&(SnapshotField::Timestamp as i32)).ok_or("Snapshot entry has no timestamp")?;
-        let timestamp = DateTime::try_from(timestamp)?;
+        let timestamp = row.get(&(SnapshotField::Timestamp as i32))
+            .map(DateTime::try_from)
+            .transpose()?
+            .unwrap_or(timestamp_if_missing);
         let string_field = |field: SnapshotField, default: &str| -> Result<String, String> {
             row.get(&(field as i32)).map_or_else(|| Ok(default.into()), String::try_from)
         };
@@ -175,41 +234,80 @@ fn parse_snapshot(value: RpcValue) -> Result<SnapshotEntries, String> {
     Ok(entries)
 }
 
-// TODO: Define getLog/getSnapshot for each site statically
+fn parse_app_history_snapshot(value: RpcValue) -> Result<SnapshotEntries, String> {
+    let timestamp = value
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("dateTime"))
+        .ok_or("App history snapshot has no dateTime metadata")?;
+    let timestamp = DateTime::try_from(timestamp)?;
+    let values = shvproto::Map::try_from(value)?;
+    let rows = values.into_iter().map(|(path, value)| {
+        let mut row = shvproto::IMap::new();
+        row.insert(SnapshotField::Timestamp as i32, timestamp.into());
+        if !path.is_empty() {
+            row.insert(SnapshotField::Path as i32, path.into());
+        }
+        row.insert(SnapshotField::Value as i32, value);
+        RpcValue::from(row)
+    }).collect::<Vec<_>>();
+    parse_snapshot(rows.into(), timestamp)
+}
+
 #[derive(Clone)]
 pub(crate) struct SnapshotPaths {
     snapshot: String,
     getlog: String,
+    source: SnapshotSource,
 }
 
 impl SnapshotPaths {
     pub(crate) fn new(site: &str, info: &SiteInfo, sub_hp: &SubHpInfo) -> Self {
         let suffix = shvrpc::util::strip_prefix_path(site, &info.sub_hp).expect("Site must be under its sub HP");
-        Self {
-            snapshot: if matches!(sub_hp, SubHpInfo::Records { .. }) {
+        let source = match sub_hp {
+            SubHpInfo::Normal { .. } => info.snapshot_source,
+            SubHpInfo::Legacy { .. } => SnapshotSource::GetLog,
+            _ => SnapshotSource::Standard,
+        };
+        let getlog = if let SubHpInfo::Legacy { getlog_path } = sub_hp {
+            shvrpc::join_path!("shv", &info.sub_hp, getlog_path, suffix)
+        } else {
+            shvrpc::join_path!("shv", site)
+        };
+        let snapshot = match source {
+            SnapshotSource::Standard => if matches!(sub_hp, SubHpInfo::Records { .. }) {
                 shvrpc::join_path!("shv", &info.sub_hp, ".history", suffix)
             } else {
                 shvrpc::join_path!("shv", site, ".history")
             },
-            getlog: if let SubHpInfo::Legacy { getlog_path } = sub_hp {
-                shvrpc::join_path!("shv", &info.sub_hp, getlog_path, suffix)
-            } else {
-                shvrpc::join_path!("shv", site)
-            },
+            SnapshotSource::AppHistory => {
+                shvrpc::join_path!("shv", site, ".app/history")
+            }
+            SnapshotSource::GetLog => getlog.clone(),
+        };
+        Self {
+            snapshot,
+            getlog,
+            source,
         }
     }
 }
 
 async fn fetch(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> Result<SnapshotEntries, String> {
-    let response: Result<RpcValue, _> = RpcCall::new(&paths.snapshot, "getSnapshot")
-        .exec(client_commands).await;
-    match response {
-        Ok(value) => return parse_snapshot(value),
-        Err(err) if matches!(err.error(), CallRpcMethodErrorKind::RpcError(error)
-            if error.code == RpcErrorCodeKind::RpcError(RpcErrorCode::MethodNotFound)) => (),
-        Err(err) => return Err(err.to_string()),
+    if paths.source == SnapshotSource::GetLog {
+        return fetch_getlog(paths, client_commands).await;
     }
 
+    let timestamp = DateTime::now();
+    let value = RpcCall::new(&paths.snapshot, "getSnapshot").param(shvproto::IMap::new())
+        .exec(client_commands).await.map_err(|err| err.to_string())?;
+    if paths.source == SnapshotSource::AppHistory {
+        return parse_app_history_snapshot(value);
+    }
+    parse_snapshot(value, timestamp)
+}
+
+async fn fetch_getlog(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> Result<SnapshotEntries, String> {
     let params = GetLog2Params {
         since: GetLog2Since::LastEntry,
         with_snapshot: true,
@@ -219,7 +317,8 @@ async fn fetch(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> 
     let value = RpcCall::new(&paths.getlog, "getLog").param(params)
         .exec(client_commands).await.map_err(|err| err.to_string())?;
     let reader = Log2Reader::new(value).map_err(|err| err.to_string())?;
-    if reader.header().record_count_limit_hit {
+    let header = reader.header();
+    if header.record_count_limit_hit && header.record_count != 0 {
         return Err("Snapshot getLog response hit the record count limit".into());
     }
     let mut entries = SnapshotEntries::new();
@@ -234,15 +333,33 @@ pub(crate) async fn fetch_with_retry(
     paths: SnapshotPaths,
     client_commands: ClientCommandSender,
     semaphore: Arc<Semaphore>,
+    app_state: Arc<crate::State>,
 ) -> SnapshotEntries {
+    let (method, path) = match paths.source {
+        SnapshotSource::Standard | SnapshotSource::AppHistory => ("getSnapshot", paths.snapshot.as_str()),
+        SnapshotSource::GetLog => ("getLog", paths.getlog.as_str()),
+    };
     loop {
+        log::debug!("[{site}] Fetching {:?} snapshot with {method} from {path}", paths.source);
         let result = {
             let _permit = semaphore.acquire().await.expect("Snapshot semaphore must be open");
+            if let Some(info) = app_state.snapshot_fetch_info.write().await.get_mut(&site) {
+                info.record_attempt();
+            }
             fetch(&paths, &client_commands).await
         };
         match result {
-            Ok(entries) => return entries,
-            Err(err) => log::warn!("[{site}] Cannot fetch snapshot: {err}"),
+            Ok(entries) => {
+                log::debug!("[{site}] Fetched snapshot with {} entries", entries.len());
+                return entries;
+            }
+            Err(err) => {
+                if let Some(info) = app_state.snapshot_fetch_info.write().await.get_mut(&site) {
+                    info.record_error(err.clone());
+                }
+                log::warn!("[{site}] Cannot fetch snapshot: {err}");
+                log::debug!("[{site}] Retrying snapshot fetch in 10 seconds");
+            }
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
@@ -251,52 +368,65 @@ pub(crate) async fn fetch_with_retry(
 #[cfg(test)]
 mod tests {
     use futures::channel::mpsc::unbounded;
-    use shvrpc::rpcmessage::RpcError;
+    use shvrpc::rpcmessage::{RpcError, RpcErrorCode};
 
     use super::*;
     use crate::util::testing::expect_rpc_call;
 
     #[test]
     fn snapshot_format_and_defaults() {
+        let missing_timestamp = DateTime::from_epoch_msec(1000);
         let entries = parse_snapshot(RpcValue::from_cpon(r#"[
             i{1:d"2026-11-14T12:00:00Z", 3:"status", 5:"get", 6:1},
             i{1:d"2026-11-14T12:00:01Z", 3:"status", 6:2},
             i{1:d"2026-11-14T12:00:02Z", 3:"status", 4:"cmdlog", 5:"set", 6:3, 7:"user", 8:true},
-            i{1:d"2026-11-14T12:00:03Z"}
-        ]"#).unwrap()).unwrap();
-        assert_eq!(entries.len(), 3);
+            i{1:d"2026-11-14T12:00:03Z"},
+            i{3:"noTimestamp", 6:4}
+        ]"#).unwrap(), missing_timestamp).unwrap();
+        assert_eq!(entries.len(), 4);
         assert_eq!(entries[&("status".into(), "chng".into(), "get".into())].value, 2.into());
         let command = &entries[&("status".into(), "cmdlog".into(), "set".into())];
         assert_eq!(command.value, 3.into());
         assert_eq!(command.user_id, "user");
         assert!(command.repeat);
         assert!(entries[&("".into(), "chng".into(), "get".into())].value.is_null());
+        assert_eq!(entries[&("noTimestamp".into(), "chng".into(), "get".into())].epoch_msec, missing_timestamp.epoch_msec());
 
-        for invalid in ["{}", "[1]", "[i{3:\"status\"}]", "[i{1:123}]", "[i{1:d\"2026-11-14T12:00:00Z\", 3:42}]"] {
-            assert!(parse_snapshot(RpcValue::from_cpon(invalid).unwrap()).is_err(), "{invalid}");
+        for invalid in ["{}", "[1]", "[i{3:42}]", "[i{1:123}]", "[i{1:d\"2026-11-14T12:00:00Z\", 3:42}]"] {
+            assert!(parse_snapshot(RpcValue::from_cpon(invalid).unwrap(), missing_timestamp).is_err(), "{invalid}");
         }
     }
 
     #[tokio::test]
-    async fn fetch_getsnapshot_and_legacy_getlog() {
-        for use_getlog in [false, true] {
+    async fn fetch_uses_selected_snapshot_source() {
+        for source in [SnapshotSource::Standard, SnapshotSource::AppHistory, SnapshotSource::GetLog] {
             let (sender, mut receiver) = unbounded();
             let sender = ClientCommandSender::from_raw(sender);
-            let paths = SnapshotPaths { snapshot: "shv/site/.history".into(), getlog: "shv/site".into() };
+            let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "site".into(), snapshot_source: source };
+            let sub_hp = SubHpInfo::Normal {
+                sync_path: ".app/history".into(),
+                download_chunk_size: 1,
+            };
+            let paths = SnapshotPaths::new("site", &info, &sub_hp);
             let driver = async {
-                if use_getlog {
-                    expect_rpc_call(&mut receiver, "shv/site/.history", "getSnapshot", None,
-                        Err(RpcError::new(RpcErrorCode::MethodNotFound, "No getSnapshot"))).await;
-                    expect_rpc_call(&mut receiver, "shv/site", "getLog", Some(GetLog2Params {
-                        since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::MAX, ..Default::default()
-                    }.into()), Ok(RpcValue::from_cpon(r#"[
-                        [d"2026-11-14T12:00:00Z", "status", 42]
-                    ]"#).unwrap())).await;
-                } else {
-                    expect_rpc_call(&mut receiver, "shv/site/.history", "getSnapshot", Some(RpcValue::null()),
-                        Ok(RpcValue::from_cpon(r#"[
-                            i{1:d"2026-11-14T12:00:00Z", 3:"status", 6:42}
+                match source {
+                    SnapshotSource::Standard => {
+                        expect_rpc_call(&mut receiver, "shv/site/.history", "getSnapshot", Some(shvproto::IMap::new().into()),
+                            Ok(RpcValue::from_cpon(r#"[
+                                i{1:d"2026-11-14T12:00:00Z", 3:"status", 6:42}
+                            ]"#).unwrap())).await;
+                    }
+                    SnapshotSource::AppHistory => {
+                        expect_rpc_call(&mut receiver, "shv/site/.app/history", "getSnapshot", Some(shvproto::IMap::new().into()),
+                            Ok(RpcValue::from_cpon(r#"<"dateTime":d"2026-11-14T12:00:00Z">{"status":42}"#).unwrap())).await;
+                    }
+                    SnapshotSource::GetLog => {
+                        expect_rpc_call(&mut receiver, "shv/site", "getLog", Some(GetLog2Params {
+                            since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::MAX, ..Default::default()
+                        }.into()), Ok(RpcValue::from_cpon(r#"[
+                            [d"2026-11-14T12:00:00Z", "status", 42]
                         ]"#).unwrap())).await;
+                    }
                 }
             };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -310,31 +440,90 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_rejects_rpc_errors_and_incomplete_logs() {
-        for incomplete in [false, true] {
+        for error_code in [RpcErrorCode::MethodNotFound, RpcErrorCode::InternalError] {
             let (sender, mut receiver) = unbounded();
             let sender = ClientCommandSender::from_raw(sender);
-            let paths = SnapshotPaths { snapshot: "shv/site/.history".into(), getlog: "shv/site".into() };
+            let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "site".into(), snapshot_source: SnapshotSource::Standard };
+            let sub_hp = SubHpInfo::Normal {
+                sync_path: ".app/history".into(),
+                download_chunk_size: 1,
+            };
+            let paths = SnapshotPaths::new("site", &info, &sub_hp);
             let driver = async {
-                expect_rpc_call(&mut receiver, "shv/site/.history", "getSnapshot", None,
-                    Err(RpcError::new(if incomplete { RpcErrorCode::MethodNotFound } else { RpcErrorCode::InternalError }, "error"))).await;
-                if incomplete {
-                    expect_rpc_call(&mut receiver, "shv/site", "getLog", None,
-                        Ok(RpcValue::from_cpon(r#"<"recordCountLimitHit":true>[]"#).unwrap())).await;
-                }
+                expect_rpc_call(&mut receiver, "shv/site/.history", "getSnapshot", Some(shvproto::IMap::new().into()),
+                    Err(RpcError::new(error_code, "error"))).await;
             };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
                 tokio::join!(fetch(&paths, &sender), driver)
             }).await.unwrap();
             assert!(result.is_err());
         }
+
+        let (sender, mut receiver) = unbounded();
+        let sender = ClientCommandSender::from_raw(sender);
+        let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "site".into(), snapshot_source: SnapshotSource::GetLog };
+        let sub_hp = SubHpInfo::Normal {
+            sync_path: ".app/history".into(),
+            download_chunk_size: 1,
+        };
+        let paths = SnapshotPaths::new("site", &info, &sub_hp);
+        let driver = async {
+            expect_rpc_call(&mut receiver, "shv/site", "getLog", Some(GetLog2Params {
+                since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::MAX, ..Default::default()
+            }.into()), Ok(RpcValue::from_cpon(r#"<"recordCount":1,"recordCountLimitHit":true>[]"#).unwrap())).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(fetch(&paths, &sender), driver)
+        }).await.unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_accepts_empty_snapshot_when_limit_hit() {
+        let (sender, mut receiver) = unbounded();
+        let sender = ClientCommandSender::from_raw(sender);
+        let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "site".into(), snapshot_source: SnapshotSource::GetLog };
+        let sub_hp = SubHpInfo::Normal {
+            sync_path: ".app/history".into(),
+            download_chunk_size: 1,
+        };
+        let paths = SnapshotPaths::new("site", &info, &sub_hp);
+        let driver = async {
+            expect_rpc_call(&mut receiver, "shv/site", "getLog", Some(GetLog2Params {
+                since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::MAX, ..Default::default()
+            }.into()),
+                Ok(RpcValue::from_cpon(r#"<"recordCount":0,"recordCountLimitHit":true>[]"#).unwrap())).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(fetch(&paths, &sender), driver)
+        }).await.unwrap();
+        assert!(result.unwrap().is_empty());
     }
 
     #[test]
     fn snapshot_paths_for_nested_sites() {
-        let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "parent".into() };
+        let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "parent".into(), snapshot_source: SnapshotSource::Standard };
         let records = SnapshotPaths::new("parent/site", &info, &SubHpInfo::Records { records: vec![] });
         assert_eq!(records.snapshot, "shv/parent/.history/site");
         let legacy = SnapshotPaths::new("parent/site", &info, &SubHpInfo::Legacy { getlog_path: ".local/history".into() });
         assert_eq!(legacy.getlog, "shv/parent/.local/history/site");
+        let normal = SubHpInfo::Normal {
+            sync_path: ".app/history".into(),
+            download_chunk_size: 1,
+        };
+        let standard = SnapshotPaths::new("parent/site", &info, &normal);
+        assert_eq!(standard.snapshot, "shv/parent/site/.history");
+        let info = SiteInfo {
+            name: "site".into(),
+            site_type: "test".into(),
+            sub_hp: "parent".into(),
+            snapshot_source: SnapshotSource::AppHistory,
+        };
+        let sub_hp = SubHpInfo::Normal {
+            sync_path: ".app/history".into(),
+            download_chunk_size: 1,
+        };
+        let app_history = SnapshotPaths::new("parent/site", &info, &sub_hp);
+        assert_eq!(app_history.snapshot, "shv/parent/site/.app/history");
     }
 }

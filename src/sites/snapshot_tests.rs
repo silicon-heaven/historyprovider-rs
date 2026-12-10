@@ -51,7 +51,7 @@ impl Worker {
         state.snapshots.write().await.insert("site".into(), SiteSnapshot::Invalid);
         let (events, receiver) = unbounded();
         let (commands, command_receiver) = unbounded();
-        let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "site".into() };
+        let info = SiteInfo { name: "site".into(), site_type: "test".into(), sub_hp: "site".into(), snapshot_source: SnapshotSource::Standard };
         let task = tokio::spawn(online_status_worker(
             "site", receiver, ClientCommandSender::from_raw(commands), state.clone(),
             SnapshotPaths::new("site", &info, &SubHpInfo::Records { records: vec![] }),

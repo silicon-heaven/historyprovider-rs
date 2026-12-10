@@ -418,6 +418,7 @@ pub mod testing {
                         name: "lol".into(),
                         site_type: "Type".to_string(),
                         sub_hp: "site1".to_owned(),
+                        snapshot_source: crate::sites::SnapshotSource::Standard,
                     })
                 ])),
                 sub_hps: Arc::new(BTreeMap::from([
@@ -433,6 +434,7 @@ pub mod testing {
             state_alarms: RwLock::default(),
             online_states: RwLock::default(),
             snapshots: RwLock::default(),
+            snapshot_fetch_info: RwLock::default(),
             app_closing: false.into(),
             last_sites_loaded: RwLock::new(None),
             sites_reload_in_progress: AtomicBool::new(false),
