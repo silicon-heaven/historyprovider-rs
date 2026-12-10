@@ -219,7 +219,8 @@ async fn fetch(paths: &SnapshotPaths, client_commands: &ClientCommandSender) -> 
     let value = RpcCall::new(&paths.getlog, "getLog").param(params)
         .exec(client_commands).await.map_err(|err| err.to_string())?;
     let reader = Log2Reader::new(value).map_err(|err| err.to_string())?;
-    if reader.header().record_count_limit_hit {
+    let header = reader.header();
+    if header.record_count_limit_hit && header.record_count != 0 {
         return Err("Snapshot getLog response hit the record count limit".into());
     }
     let mut entries = SnapshotEntries::new();
@@ -319,7 +320,7 @@ mod tests {
                     Err(RpcError::new(if incomplete { RpcErrorCode::MethodNotFound } else { RpcErrorCode::InternalError }, "error"))).await;
                 if incomplete {
                     expect_rpc_call(&mut receiver, "shv/site", "getLog", None,
-                        Ok(RpcValue::from_cpon(r#"<"recordCountLimitHit":true>[]"#).unwrap())).await;
+                        Ok(RpcValue::from_cpon(r#"<"recordCount":1,"recordCountLimitHit":true>[]"#).unwrap())).await;
                 }
             };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -327,6 +328,23 @@ mod tests {
             }).await.unwrap();
             assert!(result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_accepts_empty_snapshot_when_limit_hit() {
+        let (sender, mut receiver) = unbounded();
+        let sender = ClientCommandSender::from_raw(sender);
+        let paths = SnapshotPaths { snapshot: "shv/site/.history".into(), getlog: "shv/site".into() };
+        let driver = async {
+            expect_rpc_call(&mut receiver, "shv/site/.history", "getSnapshot", None,
+                Err(RpcError::new(RpcErrorCode::MethodNotFound, "No getSnapshot"))).await;
+            expect_rpc_call(&mut receiver, "shv/site", "getLog", None,
+                Ok(RpcValue::from_cpon(r#"<"recordCount":0,"recordCountLimitHit":true>[]"#).unwrap())).await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(fetch(&paths, &sender), driver)
+        }).await.unwrap();
+        assert!(result.unwrap().is_empty());
     }
 
     #[test]
