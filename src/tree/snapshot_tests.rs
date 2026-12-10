@@ -6,8 +6,8 @@ use shvproto::DateTime;
 use shvrpc::journalentry::JournalEntry;
 
 use super::*;
-use crate::sites::SiteInfo;
-use crate::snapshot::SnapshotEntries;
+use crate::sites::{SiteInfo, SiteOnlineStatus};
+use crate::snapshot::{SnapshotEntries, SnapshotFetchInfo, SnapshotFetchState};
 
 struct TestClient {
     state: Arc<State>,
@@ -27,7 +27,7 @@ impl TestClient {
         let (state, client, _) = crate::make_client(&config, &mut crate::AppTasks::default()).unwrap();
         *state.sites_data.write().await = SitesData {
             sites_info: Arc::new(BTreeMap::from([("group/site".into(), SiteInfo {
-                name: "site".into(), site_type: "test".into(), sub_hp: "group/site".into(),
+                name: "site".into(), site_type: "test".into(), sub_hp: "group/site".into(), snapshot_source: crate::sites::SnapshotSource::Standard,
             })])),
             sub_hps: Arc::new(BTreeMap::from([("group/site".into(), sub_hp)])),
             typeinfos: Arc::default(),
@@ -92,7 +92,10 @@ fn entries() -> SnapshotEntries {
 #[tokio::test]
 async fn current_snapshot_format_filtering_and_discovery() {
     for sub_hp in [
-        SubHpInfo::Normal { sync_path: ".app/history".into(), download_chunk_size: 1 },
+        SubHpInfo::Normal {
+            sync_path: ".app/history".into(),
+            download_chunk_size: 1,
+        },
         SubHpInfo::Legacy { getlog_path: ".local/history".into() },
         SubHpInfo::Records { records: vec!["maintenance".into()] },
         SubHpInfo::Records { records: vec![] },
@@ -134,6 +137,57 @@ async fn current_snapshot_format_filtering_and_discovery() {
         assert_eq!(error.code, RpcErrorCode::PermissionDenied.into());
         client.close().await;
     }
+}
+
+#[tokio::test]
+async fn snapshot_info_reports_fetch_status() {
+    let mut client = TestClient::new(SubHpInfo::Normal {
+        sync_path: ".app/history".into(),
+        download_chunk_size: 1,
+    }).await;
+    client.state.online_states.write().await.insert("group/site".into(), SiteOnlineStatus::Online);
+    client.state.snapshot_fetch_info.write().await.insert("group/site".into(), SnapshotFetchInfo {
+        state: SnapshotFetchState::Fetching,
+        attempts: 2,
+        last_error: Some("RPC error".into()),
+    });
+
+    let methods = client.call(
+        "_shvjournal",
+        "dir",
+        METH_SNAPSHOT_INFO.into(),
+        AccessLevel::Browse,
+    ).await.unwrap();
+    assert_eq!(methods, META_METHOD_SNAPSHOT_INFO.to_rpcvalue(shvrpc::metamethod::DirFormat::IMap));
+
+    let info = client.call("_shvjournal", METH_SNAPSHOT_INFO, RpcValue::null(), AccessLevel::Read).await.unwrap();
+    let expected = shvproto::make_map!(
+        "group/site" => shvproto::make_map!(
+            "state" => "fetching",
+            "onlineStatus" => "online",
+            "attempts" => 2,
+            "lastError" => "RPC error",
+        ),
+    );
+    assert_eq!(info, expected.into());
+
+    client.state.online_states.write().await.insert("group/site".into(), SiteOnlineStatus::Offline);
+    client.state.snapshot_fetch_info.write().await.insert("group/site".into(), SnapshotFetchInfo {
+        state: SnapshotFetchState::Invalid,
+        attempts: 0,
+        last_error: None,
+    });
+    let info = client.call("_shvjournal", METH_SNAPSHOT_INFO, RpcValue::null(), AccessLevel::Read).await.unwrap();
+    let expected = shvproto::make_map!(
+        "group/site" => shvproto::make_map!(
+            "state" => "invalid",
+            "onlineStatus" => "offline",
+            "attempts" => 0,
+            "lastError" => RpcValue::null(),
+        ),
+    );
+    assert_eq!(info, expected.into());
+    client.close().await;
 }
 
 #[tokio::test]

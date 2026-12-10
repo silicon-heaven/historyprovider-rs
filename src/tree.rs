@@ -29,7 +29,7 @@ use crate::cleanup::collect_log_files;
 use crate::getlog::{getlog_handler, GetLogResult, RECORD_COUNT_LIMIT_MAX};
 use crate::pushlog::pushlog_impl;
 use crate::records;
-use crate::sites::{SitesData, SubHpInfo};
+use crate::sites::{SiteOnlineStatus, SitesData, SubHpInfo};
 use crate::snapshot::{SiteSnapshot, SnapshotEntries, snapshot_entries_for_path, snapshot_filter, snapshot_to_rpcvalue};
 use crate::{AlarmWithTimestamp, HpConfig, State};
 
@@ -45,6 +45,7 @@ const METH_PUSH_LOG: &str = "pushLog";
 const META_METHOD_LS_FILES: MetaMethod = MetaMethod::new_static(METH_LS_FILES, shvrpc::metamethod::Flags::None, AccessLevel::Read, "Map|Null", "List", &[], "");
 const META_METHOD_GET_LOG: MetaMethod = MetaMethod::new_static(METH_GET_LOG, shvrpc::metamethod::Flags::None, AccessLevel::Read, "RpcValue", "RpcValue", &[], "");
 const META_METHOD_GET_SNAPSHOT: MetaMethod = MetaMethod::new_static(METH_GET_SNAPSHOT, shvrpc::metamethod::Flags::LargeResultHint, AccessLevel::Read, "i{s|n:ri:2}|n", "!getSnapshotR", &[], "Returns the current snapshot. Historical queries are not supported.");
+const META_METHOD_SNAPSHOT_INFO: MetaMethod = MetaMethod::new_static(METH_SNAPSHOT_INFO, shvrpc::metamethod::Flags::None, AccessLevel::Read, "Null", "Map", &[], "Returns each site's snapshot fetch state, online status, attempt count, and last error.");
 const META_METHOD_ONLINE_STATUS: MetaMethod = MetaMethod::new_static(METH_ONLINE_STATUS, shvrpc::metamethod::Flags::IsGetter, AccessLevel::Read, "Null", "i[Unknown,Offline,Online]", &[("onlinestatuschng", None)], "");
 const META_METHOD_ALARM_TABLE: MetaMethod = MetaMethod::new_static(METH_ALARM_TABLE, shvrpc::metamethod::Flags::None, AccessLevel::Read, "Null", "List", &[("alarmmod", Some("Null"))], "");
 const META_METHOD_STATE_ALARM_TABLE: MetaMethod = MetaMethod::new_static(METH_STATE_ALARM_TABLE, shvrpc::metamethod::Flags::None, AccessLevel::Read, "Null", "List", &[("statealarmmod", Some("Null"))], "");
@@ -80,6 +81,7 @@ const METH_TOTAL_LOG_SIZE: &str = "totalLogSize";
 const METH_LOG_USAGE: &str = "logUsage";
 const METH_SYNC_LOG: &str = "syncLog";
 const METH_SYNC_INFO: &str = "syncInfo";
+const METH_SNAPSHOT_INFO: &str = "snapshotInfo";
 const METH_SANITIZE_LOG: &str = "sanitizeLog";
 
 // _valuecache node methods
@@ -248,6 +250,7 @@ async fn shvjournal_request_handler(
             MetaMethod::new_static(METH_LOG_USAGE, shvrpc::metamethod::Flags::None, AccessLevel::Developer, "Null", "Decimal", &[], "Returns: percentage of space occupied by logs."),
             MetaMethod::new_static(METH_SYNC_LOG, shvrpc::metamethod::Flags::None, AccessLevel::Write, "String|Map", "List", &[], "syncLog - triggers a manual sync\nAccepts a mandatory string param, only the subtree signified by the string is synced.\nsyncLog also takes a map param in this format: {\n\twaitForFinished: bool // the method waits until the whole operation is finished and only then returns a response\n\tshvPath: string // the subtree to be synced\n}\n\nReturns: a list of all leaf sites that will be synced\n"),
             MetaMethod::new_static(METH_SYNC_INFO, shvrpc::metamethod::Flags::None, AccessLevel::Read, "String", "Map", &[], "syncInfo - returns info about sites' sync status\nOptionally takes a string that filters the sites by prefix.\n\nReturns: a map where they is the path of the site and the value is a map with a status string and a last updated timestamp.\n"),
+            META_METHOD_SNAPSHOT_INFO,
             MetaMethod::new_static(METH_SANITIZE_LOG, shvrpc::metamethod::Flags::None, AccessLevel::Developer, "Null", "String", &[], ""),
         ];
         match method {
@@ -273,6 +276,28 @@ async fn shvjournal_request_handler(
                 ),
                 METH_SYNC_LOG => return m.resolve(METHODS, async move || sync_log_request_handler(&param, app_state).await),
                 METH_SYNC_INFO => return m.resolve(METHODS, async move || Ok((*app_state.sync_data.sites_sync_info.read().await).clone())),
+                METH_SNAPSHOT_INFO => return m.resolve(METHODS, async move || {
+                    let statuses = app_state.snapshot_fetch_info.read().await;
+                    let online_states = app_state.online_states.read().await;
+                    let mut result = shvproto::Map::new();
+                    for (site, info) in statuses.iter() {
+                        let status = match online_states.get(site) {
+                            Some(SiteOnlineStatus::Unknown) => "unknown".into(),
+                            Some(SiteOnlineStatus::Offline) => "offline".into(),
+                            Some(SiteOnlineStatus::Online) => "online".into(),
+                            None => RpcValue::null(),
+                        };
+                        let last_error = info.last_error.as_ref()
+                            .map_or_else(RpcValue::null, |error| error.clone().into());
+                        result.insert(site.clone(), shvproto::make_map!(
+                            "state" => info.state.as_str(),
+                            "onlineStatus" => status,
+                            "attempts" => info.attempts,
+                            "lastError" => last_error,
+                        ).into());
+                    }
+                    Ok::<RpcValue, RpcError>(result.into())
+                }),
                 METH_SANITIZE_LOG => return m.resolve(METHODS, async move || app_state.sync_cmd_tx
                         .send(crate::sync::SyncCommand::Cleanup)
                         .map(|_| true)
@@ -1062,6 +1087,7 @@ mod tests {
             name: "site".to_string(),
             site_type: "type".to_string(),
             sub_hp: sub_hp.to_string(),
+            snapshot_source: crate::sites::SnapshotSource::Standard,
         }
     }
 

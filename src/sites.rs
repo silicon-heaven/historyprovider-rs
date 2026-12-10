@@ -20,7 +20,7 @@ use tokio::time::timeout;
 use tokio_stream::StreamMap;
 
 use crate::alarm::{collect_alarms, collect_state_alarms, Alarm};
-use crate::snapshot::{SiteSnapshot, SnapshotEntries, SnapshotPaths, fetch_with_retry, notification_entry};
+use crate::snapshot::{SiteSnapshot, SnapshotEntries, SnapshotFetchInfo, SnapshotPaths, fetch_with_retry, notification_entry};
 use crate::util::{subscribe, subscription_prefix_path};
 use crate::{AlarmWithTimestamp, State};
 
@@ -49,6 +49,7 @@ pub(crate) struct SiteInfo {
     pub(crate) name: String,
     pub(crate) site_type: String,
     pub(crate) sub_hp: String,
+    pub(crate) snapshot_source: SnapshotSource,
 }
 
 fn collect_sites(
@@ -72,12 +73,25 @@ fn collect_sites(
                 .get(key)
                 .and_then(|val| String::try_from(val).ok())
                 .unwrap_or_else(|| default.into());
+            let hp3 = sites_subtree.get("HP3").map(RpcValue::as_map);
+            let is_records = hp3.is_some_and(|hp| hp.get("type").is_some_and(|ty| ty.as_str() == "records"));
+            let snapshot_source = if is_records {
+                SnapshotSource::Standard
+            } else if sites_subtree.contains_key("HP") {
+                SnapshotSource::GetLog
+            } else {
+                hp3
+                    .and_then(|hp| hp.get("snapshotSource"))
+                    .and_then(SnapshotSource::from_rpc_value)
+                    .unwrap_or(SnapshotSource::Standard)
+            };
             BTreeMap::from([(
                     path_prefix.join("/"),
                     SiteInfo {
                         name: get_or_default("name", "<undefined>"),
                         site_type: get_or_default("type", "<undefined>"),
                         sub_hp: String::default(),
+                        snapshot_source,
                     },
             )])
         } else {
@@ -94,6 +108,23 @@ fn collect_sites(
             )
         )
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotSource {
+    Standard,
+    AppHistory,
+    GetLog,
+}
+
+impl SnapshotSource {
+    fn from_rpc_value(value: &RpcValue) -> Option<Self> {
+        match value.as_str() {
+            "appHistory" => Some(Self::AppHistory),
+            "getLog" => Some(Self::GetLog),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -260,10 +291,13 @@ async fn set_online_status(
 )
 {
     let site = site.as_ref();
-    if new_status != SiteOnlineStatus::Online
-        && let Some(snapshot) = app_state.snapshots.write().await.get_mut(site)
-    {
-        *snapshot = SiteSnapshot::Invalid;
+    if new_status != SiteOnlineStatus::Online {
+        if let Some(snapshot) = app_state.snapshots.write().await.get_mut(site) {
+            *snapshot = SiteSnapshot::Invalid;
+        }
+        if let Some(info) = app_state.snapshot_fetch_info.write().await.get_mut(site) {
+            info.invalidate();
+        }
     }
     let mut online_states = app_state.online_states.write().await;
     let Some(online_state) = online_states.get_mut(site) else {
@@ -407,6 +441,9 @@ fn online_status_worker(
                     snapshot_fetch = None;
                     let mut snapshots = app_state.snapshots.write().await;
                     if let Some(entries) = snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)) {
+                        if let Some(info) = app_state.snapshot_fetch_info.write().await.get_mut(&site) {
+                            info.mark_ready();
+                        }
                         update_site_alarms(&site, entries.values(), true, &client_commands, &app_state).await;
                     }
                     continue;
@@ -447,8 +484,12 @@ fn online_status_worker(
                 let snapshot = snapshots.get_mut(&site).expect("Non-pushlog site has snapshot state");
                 if matches!(snapshot, SiteSnapshot::Invalid) {
                     *snapshot = SiteSnapshot::Initializing(BTreeMap::new());
+                    if let Some(info) = app_state.snapshot_fetch_info.write().await.get_mut(&site) {
+                        info.begin_fetch();
+                    }
                     snapshot_fetch = Some(Box::pin(fetch_with_retry(
                         site.clone(), snapshot_paths.clone(), client_commands.clone(), snapshot_semaphore.clone(),
+                        Arc::clone(&app_state),
                     )));
                 }
                 if let Some(entry) = notification {
@@ -713,6 +754,10 @@ async fn reload_sites(
         .filter(|(_, info)| sub_hps.get(&info.sub_hp).is_some_and(|hp| !matches!(hp, SubHpInfo::PushLog)))
         .map(|(site, _)| (site.clone(), SiteSnapshot::Invalid))
         .collect();
+    *app_state.snapshot_fetch_info.write().await = sites_info.iter()
+        .filter(|(_, info)| sub_hps.get(&info.sub_hp).is_some_and(|hp| !matches!(hp, SubHpInfo::PushLog)))
+        .map(|(site, _)| (site.clone(), SnapshotFetchInfo::default()))
+        .collect();
     app_state.alarms.write().await.retain(|site, _| sites_info.contains_key(site));
     app_state.state_alarms.write().await.retain(|site, _| sites_info.contains_key(site));
     let mut online_status_channels = BTreeMap::new();
@@ -939,7 +984,7 @@ mod tests {
 
     #[test]
     fn parse_notification() {
-        let dummy_siteinfo = || SiteInfo { name: String::default(), site_type: String::default(), sub_hp: String::default() };
+        let dummy_siteinfo = || SiteInfo { name: String::default(), site_type: String::default(), sub_hp: String::default(), snapshot_source: super::SnapshotSource::Standard };
         let sites_info = BTreeMap::from([
             ("foo/site1".to_string(), dummy_siteinfo()),
             ("foo/site2".to_string(), dummy_siteinfo()),
@@ -990,6 +1035,7 @@ mod tests {
                 name: "test1".to_string(),
                 site_type: "DepotG3".to_string(),
                 sub_hp: String::default(),
+                snapshot_source: super::SnapshotSource::Standard,
             }))
         .collect::<BTreeMap<_,_>>());
     }
@@ -1011,6 +1057,55 @@ mod tests {
             panic!("records_site should be a records sub HP");
         };
         assert_eq!(records, &vec!["passages".to_string(), "maintenance".to_string()]);
+    }
+
+    #[test]
+    fn collect_nested_site_snapshot_source() {
+        let sites_tree = RpcValue::from_cpon(r#"{
+            "parent_hp": {
+                "_meta": {"HP3": {"type": "HP3", "snapshotSource": "getLog"}},
+                "branch": {
+                    "app_history_leaf": {
+                        "_meta": {
+                            "type": "test",
+                            "name": "app_history_leaf",
+                            "HP3": {
+                                "syncPath": ".app/history",
+                                "snapshotSource": "appHistory"
+                            }
+                        }
+                    },
+                    "default_leaf": {
+                        "_meta": {
+                            "type": "test",
+                            "name": "default_leaf",
+                            "HP3": {}
+                        }
+                    },
+                    "legacy_leaf": {
+                        "_meta": {
+                            "type": "test",
+                            "name": "legacy_leaf",
+                            "HP": {}
+                        }
+                    }
+                }
+            }
+        }"#).unwrap();
+        let sub_hps = super::collect_sub_hps(&[], sites_tree.as_map());
+        assert!(matches!(
+            sub_hps.get("parent_hp"),
+            Some(super::SubHpInfo::Normal { .. })
+        ));
+        assert!(!sub_hps.contains_key("parent_hp/branch/app_history_leaf"));
+
+        let sites = super::collect_sites(&[], sites_tree.as_map());
+        assert_eq!(
+            sites["parent_hp/branch/app_history_leaf"].snapshot_source,
+            super::SnapshotSource::AppHistory
+        );
+        assert_eq!(sites["parent_hp/branch/default_leaf"].snapshot_source, super::SnapshotSource::Standard);
+        assert_eq!(sites["parent_hp/branch/legacy_leaf"].snapshot_source, super::SnapshotSource::GetLog);
     }
 
     #[async_trait::async_trait]
