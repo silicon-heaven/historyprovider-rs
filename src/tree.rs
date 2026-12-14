@@ -277,7 +277,7 @@ async fn shvjournal_request_handler(
                 METH_SYNC_LOG => return m.resolve(METHODS, async move || sync_log_request_handler(&param, app_state).await),
                 METH_SYNC_INFO => return m.resolve(METHODS, async move || Ok((*app_state.sync_data.sites_sync_info.read().await).clone())),
                 METH_SNAPSHOT_INFO => return m.resolve(METHODS, async move || {
-                    let statuses = app_state.snapshot_fetch_info.read().await.iter()
+                    let statuses = app_state.snapshot_fetch_info.lock().await.iter()
                         .map(|(site, info)| (site.clone(), (info.state, info.attempts, info.last_error.clone())))
                         .collect::<BTreeMap<_, _>>();
                     let online_states = app_state.online_states.read().await.clone();
