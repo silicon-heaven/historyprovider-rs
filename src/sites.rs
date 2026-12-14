@@ -110,6 +110,29 @@ fn collect_sites(
         .collect()
 }
 
+fn collect_sites_at_root(
+    root: Option<&str>,
+    sites_tree: &shvproto::Map,
+) -> BTreeMap<String, SiteInfo> {
+    let Some(root) = root else {
+        return collect_sites(&[], sites_tree);
+    };
+
+    let path_segments = root
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    let mut subtree = sites_tree;
+    for segment in &path_segments {
+        let Some(value) = subtree.get(*segment) else {
+            return BTreeMap::new();
+        };
+        subtree = value.as_map();
+    }
+
+    collect_sites(&path_segments, subtree)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SnapshotSource {
     Standard,
@@ -589,6 +612,8 @@ async fn reload_sites(
 ) -> Option<SitesTaskState>
 {
     let _reload_guard = crate::ReloadGuard::new(&app_state.sites_reload_in_progress);
+    // Warning: HP_SITES_ROOT is a DEBUG-only feature. Do NOT use it configure hp-rs in production.
+    let sites_root = std::env::var("HP_SITES_ROOT").ok();
     log::info!("Getting sites info");
 
     let (sites_info, sub_hps) = 'sites_get_loop: loop {
@@ -612,7 +637,7 @@ async fn reload_sites(
                     std::process::abort();
                 }
                 let sub_hps = collect_sub_hps(&[], &sites);
-                let mut sites_info = collect_sites(&[], &sites);
+                let mut sites_info = collect_sites_at_root(sites_root.as_deref(), &sites);
                 for (path, site_info) in &mut sites_info {
                     if let Some((prefix, _)) = find_longest_path_prefix(&sub_hps, path) {
                         site_info.sub_hp = prefix.into();
@@ -1022,7 +1047,7 @@ mod tests {
                 "_meta" => shvproto::make_map!("type" => "DepotG3", "name" => "test1", "HP3" => shvproto::make_map!())
             ),
         );
-        let sites = super::collect_sites(&[], &sites_tree);
+        let sites = super::collect_sites_at_root(None, &sites_tree);
         println!("{sites_tree:#?}");
         println!("sites: {}", sites
             .iter()
@@ -1038,6 +1063,53 @@ mod tests {
                 snapshot_source: super::SnapshotSource::Standard,
             }))
         .collect::<BTreeMap<_,_>>());
+    }
+
+    #[test]
+    fn collect_sites_at_selected_root() {
+        let sites_tree = RpcValue::from_cpon(
+            r#"{
+            "parent_hp": {
+                "_meta": {"HP3": {"type": "HP3"}},
+                "branch": {
+                    "selected_site": {
+                        "_meta": {"type": "test", "name": "selected_site", "HP3": {}}
+                    },
+                    "other_site": {
+                        "_meta": {"type": "test", "name": "other_site", "HP3": {}}
+                    }
+                },
+                "other_branch": {
+                    "outside_site": {
+                        "_meta": {"type": "test", "name": "outside_site", "HP3": {}}
+                    }
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let sites = super::collect_sites_at_root(Some("parent_hp/branch"), sites_tree.as_map());
+        let sub_hps = super::collect_sub_hps(&[], sites_tree.as_map());
+
+        assert_eq!(
+            sites.keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "parent_hp/branch/other_site".to_string(),
+                "parent_hp/branch/selected_site".to_string(),
+            ]
+        );
+        assert!(sub_hps.contains_key("parent_hp"));
+    }
+
+    #[test]
+    fn collect_sites_at_missing_root_is_empty() {
+        let sites_tree = shvproto::make_map!(
+            "site" => shvproto::make_map!(
+                "_meta" => shvproto::make_map!("type" => "DepotG3", "name" => "test1", "HP3" => shvproto::make_map!())
+            ),
+        );
+
+        assert!(super::collect_sites_at_root(Some("missing"), &sites_tree).is_empty());
     }
 
     #[test]
