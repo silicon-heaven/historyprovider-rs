@@ -311,7 +311,7 @@ async fn fetch_getlog(paths: &SnapshotPaths, client_commands: &ClientCommandSend
     let params = GetLog2Params {
         since: GetLog2Since::LastEntry,
         with_snapshot: true,
-        record_count_limit: i64::MAX,
+        record_count_limit: i64::from(i32::MAX),
         ..Default::default()
     };
     let value = RpcCall::new(&paths.getlog, "getLog").param(params)
@@ -422,7 +422,7 @@ mod tests {
                     }
                     SnapshotSource::GetLog => {
                         expect_rpc_call(&mut receiver, "shv/site", "getLog", Some(GetLog2Params {
-                            since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::MAX, ..Default::default()
+                            since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::from(i32::MAX), ..Default::default()
                         }.into()), Ok(RpcValue::from_cpon(r#"[
                             [d"2026-11-14T12:00:00Z", "status", 42]
                         ]"#).unwrap())).await;
@@ -469,7 +469,7 @@ mod tests {
         let paths = SnapshotPaths::new("site", &info, &sub_hp);
         let driver = async {
             expect_rpc_call(&mut receiver, "shv/site", "getLog", Some(GetLog2Params {
-                since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::MAX, ..Default::default()
+                since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::from(i32::MAX), ..Default::default()
             }.into()), Ok(RpcValue::from_cpon(r#"<"recordCount":1,"recordCountLimitHit":true>[]"#).unwrap())).await;
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -490,7 +490,7 @@ mod tests {
         let paths = SnapshotPaths::new("site", &info, &sub_hp);
         let driver = async {
             expect_rpc_call(&mut receiver, "shv/site", "getLog", Some(GetLog2Params {
-                since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::MAX, ..Default::default()
+                since: GetLog2Since::LastEntry, with_snapshot: true, record_count_limit: i64::from(i32::MAX), ..Default::default()
             }.into()),
                 Ok(RpcValue::from_cpon(r#"<"recordCount":0,"recordCountLimitHit":true>[]"#).unwrap())).await;
         };
