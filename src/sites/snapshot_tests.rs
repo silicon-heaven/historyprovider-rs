@@ -254,11 +254,12 @@ async fn snapshot_info_remains_accessible_when_site_goes_offline_after_fetch_err
     worker.status(SiteOnlineStatus::Offline);
     worker.signal("onlinestatuschng", 1.into()).await;
     worker.signal("alarmmod", RpcValue::null()).await;
-    let fetch_info = worker.state.snapshot_fetch_info.lock().unwrap();
-    assert!(matches!(fetch_info["site"].state, crate::snapshot::SnapshotFetchState::Invalid));
-    assert_eq!(fetch_info["site"].attempts, 1);
-    assert!(fetch_info["site"].last_error.is_some());
-    drop(fetch_info);
+    {
+        let fetch_info = worker.state.snapshot_fetch_info.lock().unwrap();
+        assert!(matches!(fetch_info["site"].state, crate::snapshot::SnapshotFetchState::Invalid));
+        assert_eq!(fetch_info["site"].attempts, 1);
+        assert!(fetch_info["site"].last_error.is_some());
+    }
     worker.close().await;
 }
 
