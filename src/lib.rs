@@ -11,7 +11,7 @@ use shvproto::RpcValue;
 use shvrpc::client::ClientConfig;
 use size::Size;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 use crate::alarm::Alarm;
 use crate::sync::SyncData;
@@ -115,7 +115,7 @@ pub struct State {
     state_alarms: RwLock<BTreeMap<String, Vec<AlarmWithTimestamp>>>,
     online_states: RwLock<BTreeMap<String, SiteOnlineStatus>>,
     snapshots: RwLock<BTreeMap<String, snapshot::SiteSnapshot>>,
-    snapshot_fetch_info: Mutex<BTreeMap<String, snapshot::SnapshotFetchInfo>>,
+    snapshot_fetch_info: std::sync::Mutex<BTreeMap<String, snapshot::SnapshotFetchInfo>>,
     config: HpConfig,
     sync_cmd_tx: DedupSender<sync::SyncCommand>,
     app_closing: AtomicBool,
@@ -159,7 +159,7 @@ pub fn make_client(hp_config: &HpConfig, tasks: &mut AppTasks) -> shvrpc::Result
         state_alarms: RwLock::default(),
         online_states: RwLock::default(),
         snapshots: RwLock::default(),
-        snapshot_fetch_info: Mutex::default(),
+        snapshot_fetch_info: std::sync::Mutex::default(),
         config: hp_config.clone(),
         sync_cmd_tx,
         app_closing: AtomicBool::new(false),

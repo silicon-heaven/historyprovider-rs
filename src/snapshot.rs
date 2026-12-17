@@ -343,7 +343,7 @@ pub(crate) async fn fetch_with_retry(
         log::debug!("[{site}] Fetching {:?} snapshot with {method} from {path}", paths.source);
         let result = {
             let _permit = semaphore.acquire().await.expect("Snapshot semaphore must be open");
-            if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(&site) {
+            if let Some(info) = app_state.snapshot_fetch_info.lock().unwrap().get_mut(&site) {
                 info.record_attempt();
             }
             fetch(&paths, &client_commands).await
@@ -354,7 +354,7 @@ pub(crate) async fn fetch_with_retry(
                 return entries;
             }
             Err(err) => {
-                if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(&site) {
+                if let Some(info) = app_state.snapshot_fetch_info.lock().unwrap().get_mut(&site) {
                     info.record_error(err.clone());
                 }
                 log::warn!("[{site}] Cannot fetch snapshot: {err}");

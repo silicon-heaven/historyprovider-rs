@@ -318,7 +318,7 @@ async fn set_online_status(
         if let Some(snapshot) = app_state.snapshots.write().await.get_mut(site) {
             *snapshot = SiteSnapshot::Invalid;
         }
-        if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(site) {
+        if let Some(info) = app_state.snapshot_fetch_info.lock().unwrap().get_mut(site) {
             info.invalidate();
         }
     }
@@ -464,7 +464,7 @@ fn online_status_worker(
                     snapshot_fetch = None;
                     let mut snapshots = app_state.snapshots.write().await;
                     if let Some(entries) = snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)) {
-                        if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(&site) {
+                        if let Some(info) = app_state.snapshot_fetch_info.lock().unwrap().get_mut(&site) {
                             info.mark_ready();
                         }
                         update_site_alarms(&site, entries.values(), true, &client_commands, &app_state).await;
@@ -507,7 +507,7 @@ fn online_status_worker(
                 let snapshot = snapshots.get_mut(&site).expect("Non-pushlog site has snapshot state");
                 if matches!(snapshot, SiteSnapshot::Invalid) {
                     *snapshot = SiteSnapshot::Initializing(BTreeMap::new());
-                    if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(&site) {
+                    if let Some(info) = app_state.snapshot_fetch_info.lock().unwrap().get_mut(&site) {
                         info.begin_fetch();
                     }
                     snapshot_fetch = Some(Box::pin(fetch_with_retry(
@@ -779,7 +779,7 @@ async fn reload_sites(
         .filter(|(_, info)| sub_hps.get(&info.sub_hp).is_some_and(|hp| !matches!(hp, SubHpInfo::PushLog)))
         .map(|(site, _)| (site.clone(), SiteSnapshot::Invalid))
         .collect();
-    *app_state.snapshot_fetch_info.lock().await = sites_info.iter()
+    *app_state.snapshot_fetch_info.lock().unwrap() = sites_info.iter()
         .filter(|(_, info)| sub_hps.get(&info.sub_hp).is_some_and(|hp| !matches!(hp, SubHpInfo::PushLog)))
         .map(|(site, _)| (site.clone(), SnapshotFetchInfo::default()))
         .collect();
