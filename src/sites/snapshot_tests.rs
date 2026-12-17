@@ -236,6 +236,34 @@ async fn offline_cancels_snapshot_fetch_before_reconnect() {
 }
 
 #[tokio::test]
+async fn snapshot_info_remains_accessible_when_site_goes_offline_after_fetch_error() {
+    let mut worker = Worker::new().await;
+    worker.state.snapshot_fetch_info.lock().unwrap().insert("site".into(), SnapshotFetchInfo::default());
+    worker.status(SiteOnlineStatus::Online);
+    worker.signal("onlinestatuschng", 2.into()).await;
+    let PendingSnapshot { request, responses } = worker.snapshot_request().await;
+
+    let mut response = request.prepare_response().unwrap();
+    response.set_error(RpcError::new(RpcErrorCode::InternalError, "Snapshot fetch failed"));
+    responses.unbounded_send(response.to_frame().unwrap()).unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !responses.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("Snapshot RPC response was not consumed");
+    worker.status(SiteOnlineStatus::Offline);
+    worker.signal("onlinestatuschng", 1.into()).await;
+    worker.signal("alarmmod", RpcValue::null()).await;
+    {
+        let fetch_info = worker.state.snapshot_fetch_info.lock().unwrap();
+        assert!(matches!(fetch_info["site"].state, crate::snapshot::SnapshotFetchState::Invalid));
+        assert_eq!(fetch_info["site"].attempts, 1);
+        assert!(fetch_info["site"].last_error.is_some());
+    }
+    worker.close().await;
+}
+
+#[tokio::test]
 async fn disconnect_cancels_snapshot_fetch() {
     let mut worker = Worker::new().await;
     worker.status(SiteOnlineStatus::Online);

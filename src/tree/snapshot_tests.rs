@@ -146,7 +146,7 @@ async fn snapshot_info_reports_fetch_status() {
         download_chunk_size: 1,
     }).await;
     client.state.online_states.write().await.insert("group/site".into(), SiteOnlineStatus::Online);
-    client.state.snapshot_fetch_info.lock().await.insert("group/site".into(), SnapshotFetchInfo {
+    client.state.snapshot_fetch_info.lock().unwrap().insert("group/site".into(), SnapshotFetchInfo {
         state: SnapshotFetchState::Fetching,
         attempts: 2,
         last_error: Some("RPC error".into()),
@@ -172,7 +172,7 @@ async fn snapshot_info_reports_fetch_status() {
     assert_eq!(info, expected.into());
 
     client.state.online_states.write().await.insert("group/site".into(), SiteOnlineStatus::Offline);
-    client.state.snapshot_fetch_info.lock().await.insert("group/site".into(), SnapshotFetchInfo {
+    client.state.snapshot_fetch_info.lock().unwrap().insert("group/site".into(), SnapshotFetchInfo {
         state: SnapshotFetchState::Invalid,
         attempts: 0,
         last_error: None,

@@ -16,6 +16,7 @@ use shvrpc::typeinfo::TypeInfo;
 use shvrpc::util::find_longest_path_prefix;
 use shvrpc::{join_path, RpcMessageMetaTags};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_stream::StreamMap;
 
@@ -318,7 +319,7 @@ async fn set_online_status(
         if let Some(snapshot) = app_state.snapshots.write().await.get_mut(site) {
             *snapshot = SiteSnapshot::Invalid;
         }
-        if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(site) {
+        if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(site) {
             info.invalidate();
         }
     }
@@ -456,15 +457,16 @@ fn online_status_worker(
 
     debug!(target: "OnlineStatus", "[{site}] Worker started");
     async move {
-        let mut snapshot_fetch: Option<futures::future::BoxFuture<'static, SnapshotEntries>> = None;
+        let mut snapshot_fetch: Option<JoinHandle<SnapshotEntries>> = None;
         loop {
             let event = tokio::select! {
                 event = timeout(ONLINE_TIMER, events.next()) => event,
-                entries = async { snapshot_fetch.as_mut().expect("Snapshot fetch exists").await }, if snapshot_fetch.is_some() => {
+                result = async { snapshot_fetch.as_mut().expect("Snapshot fetch exists").await }, if snapshot_fetch.is_some() => {
                     snapshot_fetch = None;
+                    let entries = result.expect("Snapshot fetch task must complete");
                     let mut snapshots = app_state.snapshots.write().await;
                     if let Some(entries) = snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)) {
-                        if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(&site) {
+                        if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(&site) {
                             info.mark_ready();
                         }
                         update_site_alarms(&site, entries.values(), true, &client_commands, &app_state).await;
@@ -480,6 +482,10 @@ fn online_status_worker(
                 // Channel closed
                 Ok(None) => {
                     debug!(target: "OnlineStatus", "[{site}] Events channel closed");
+                    if let Some(snapshot_fetch) = snapshot_fetch.take() {
+                        snapshot_fetch.abort();
+                        snapshot_fetch.await.ok();
+                    }
                     set_online_status(&site, SiteOnlineStatus::Unknown, &client_commands, &app_state).await;
                     break;
                 }
@@ -501,16 +507,24 @@ fn online_status_worker(
                     }
                 }
             };
+            // Dropping the in-flight future prevents an earlier online period's
+            // response from initializing a later snapshot.
+            if status != SiteOnlineStatus::Online
+                && let Some(snapshot_fetch) = snapshot_fetch.take()
+            {
+                snapshot_fetch.abort();
+                snapshot_fetch.await.ok();
+            }
             set_online_status(&site, status, &client_commands, &app_state).await;
             if status == SiteOnlineStatus::Online {
                 let mut snapshots = app_state.snapshots.write().await;
                 let snapshot = snapshots.get_mut(&site).expect("Non-pushlog site has snapshot state");
                 if matches!(snapshot, SiteSnapshot::Invalid) {
                     *snapshot = SiteSnapshot::Initializing(BTreeMap::new());
-                    if let Some(info) = app_state.snapshot_fetch_info.lock().await.get_mut(&site) {
+                    if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(&site) {
                         info.begin_fetch();
                     }
-                    snapshot_fetch = Some(Box::pin(fetch_with_retry(
+                    snapshot_fetch = Some(tokio::spawn(fetch_with_retry(
                         site.clone(), snapshot_paths.clone(), client_commands.clone(), snapshot_semaphore.clone(),
                         Arc::clone(&app_state),
                     )));
@@ -523,10 +537,6 @@ fn online_status_worker(
                         update_site_alarms(&site, std::iter::once(&entry), false, &client_commands, &app_state).await;
                     }
                 }
-            } else {
-                // Dropping the in-flight future prevents an earlier online period's
-                // response from initializing a later snapshot.
-                snapshot_fetch = None;
             }
         }
         debug!(target: "OnlineStatus", "[{site}] Worker finished");
@@ -779,7 +789,7 @@ async fn reload_sites(
         .filter(|(_, info)| sub_hps.get(&info.sub_hp).is_some_and(|hp| !matches!(hp, SubHpInfo::PushLog)))
         .map(|(site, _)| (site.clone(), SiteSnapshot::Invalid))
         .collect();
-    *app_state.snapshot_fetch_info.lock().await = sites_info.iter()
+    *app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass") = sites_info.iter()
         .filter(|(_, info)| sub_hps.get(&info.sub_hp).is_some_and(|hp| !matches!(hp, SubHpInfo::PushLog)))
         .map(|(site, _)| (site.clone(), SnapshotFetchInfo::default()))
         .collect();
