@@ -16,6 +16,7 @@ use shvrpc::typeinfo::TypeInfo;
 use shvrpc::util::find_longest_path_prefix;
 use shvrpc::{join_path, RpcMessageMetaTags};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_stream::StreamMap;
 
@@ -456,12 +457,13 @@ fn online_status_worker(
 
     debug!(target: "OnlineStatus", "[{site}] Worker started");
     async move {
-        let mut snapshot_fetch: Option<futures::future::BoxFuture<'static, SnapshotEntries>> = None;
+        let mut snapshot_fetch: Option<JoinHandle<SnapshotEntries>> = None;
         loop {
             let event = tokio::select! {
                 event = timeout(ONLINE_TIMER, events.next()) => event,
-                entries = async { snapshot_fetch.as_mut().expect("Snapshot fetch exists").await }, if snapshot_fetch.is_some() => {
+                result = async { snapshot_fetch.as_mut().expect("Snapshot fetch exists").await }, if snapshot_fetch.is_some() => {
                     snapshot_fetch = None;
+                    let entries = result.expect("Snapshot fetch task must complete");
                     let mut snapshots = app_state.snapshots.write().await;
                     if let Some(entries) = snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)) {
                         if let Some(info) = app_state.snapshot_fetch_info.lock().unwrap().get_mut(&site) {
@@ -480,6 +482,10 @@ fn online_status_worker(
                 // Channel closed
                 Ok(None) => {
                     debug!(target: "OnlineStatus", "[{site}] Events channel closed");
+                    if let Some(snapshot_fetch) = snapshot_fetch.take() {
+                        snapshot_fetch.abort();
+                        let _ = snapshot_fetch.await;
+                    }
                     set_online_status(&site, SiteOnlineStatus::Unknown, &client_commands, &app_state).await;
                     break;
                 }
@@ -501,6 +507,14 @@ fn online_status_worker(
                     }
                 }
             };
+            // Dropping the in-flight future prevents an earlier online period's
+            // response from initializing a later snapshot.
+            if status != SiteOnlineStatus::Online
+                && let Some(snapshot_fetch) = snapshot_fetch.take()
+            {
+                snapshot_fetch.abort();
+                let _ = snapshot_fetch.await;
+            }
             set_online_status(&site, status, &client_commands, &app_state).await;
             if status == SiteOnlineStatus::Online {
                 let mut snapshots = app_state.snapshots.write().await;
@@ -510,7 +524,7 @@ fn online_status_worker(
                     if let Some(info) = app_state.snapshot_fetch_info.lock().unwrap().get_mut(&site) {
                         info.begin_fetch();
                     }
-                    snapshot_fetch = Some(Box::pin(fetch_with_retry(
+                    snapshot_fetch = Some(tokio::spawn(fetch_with_retry(
                         site.clone(), snapshot_paths.clone(), client_commands.clone(), snapshot_semaphore.clone(),
                         Arc::clone(&app_state),
                     )));
@@ -523,10 +537,6 @@ fn online_status_worker(
                         update_site_alarms(&site, std::iter::once(&entry), false, &client_commands, &app_state).await;
                     }
                 }
-            } else {
-                // Dropping the in-flight future prevents an earlier online period's
-                // response from initializing a later snapshot.
-                snapshot_fetch = None;
             }
         }
         debug!(target: "OnlineStatus", "[{site}] Worker finished");
