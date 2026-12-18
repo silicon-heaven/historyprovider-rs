@@ -464,11 +464,16 @@ fn online_status_worker(
                 result = async { snapshot_fetch.as_mut().expect("Snapshot fetch exists").await }, if snapshot_fetch.is_some() => {
                     snapshot_fetch = None;
                     let entries = result.expect("Snapshot fetch task must complete");
-                    let mut snapshots = app_state.snapshots.write().await;
-                    if let Some(entries) = snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)) {
-                        if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(&site) {
-                            info.mark_ready();
-                        }
+                    let entries = {
+                        let mut snapshots = app_state.snapshots.write().await;
+                        snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)).map(|entries| {
+                            if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(&site) {
+                                info.mark_ready();
+                            }
+                            entries.clone()
+                        })
+                    };
+                    if let Some(entries) = entries {
                         update_site_alarms(&site, entries.values(), true, &client_commands, &app_state).await;
                     }
                     continue;
