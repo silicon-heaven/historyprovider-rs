@@ -16,9 +16,9 @@ use shvrpc::typeinfo::TypeInfo;
 use shvrpc::util::find_longest_path_prefix;
 use shvrpc::{join_path, RpcMessageMetaTags};
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_stream::StreamMap;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::alarm::{collect_alarms, collect_state_alarms, Alarm};
 use crate::snapshot::{SiteSnapshot, SnapshotEntries, SnapshotFetchInfo, SnapshotPaths, fetch_with_retry, notification_entry};
@@ -457,18 +457,23 @@ fn online_status_worker(
 
     debug!(target: "OnlineStatus", "[{site}] Worker started");
     async move {
-        let mut snapshot_fetch: Option<JoinHandle<SnapshotEntries>> = None;
+        let mut snapshot_fetch: Option<AbortOnDropHandle<SnapshotEntries>> = None;
         loop {
             let event = tokio::select! {
                 event = timeout(ONLINE_TIMER, events.next()) => event,
                 result = async { snapshot_fetch.as_mut().expect("Snapshot fetch exists").await }, if snapshot_fetch.is_some() => {
                     snapshot_fetch = None;
                     let entries = result.expect("Snapshot fetch task must complete");
-                    let mut snapshots = app_state.snapshots.write().await;
-                    if let Some(entries) = snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)) {
-                        if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(&site) {
-                            info.mark_ready();
-                        }
+                    let entries = {
+                        let mut snapshots = app_state.snapshots.write().await;
+                        snapshots.get_mut(&site).and_then(|snapshot| snapshot.finalize(entries)).map(|entries| {
+                            if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(&site) {
+                                info.mark_ready();
+                            }
+                            entries.clone()
+                        })
+                    };
+                    if let Some(entries) = entries {
                         update_site_alarms(&site, entries.values(), true, &client_commands, &app_state).await;
                     }
                     continue;
@@ -524,10 +529,10 @@ fn online_status_worker(
                     if let Some(info) = app_state.snapshot_fetch_info.lock().expect("snapshot_fetch_info lock should pass").get_mut(&site) {
                         info.begin_fetch();
                     }
-                    snapshot_fetch = Some(tokio::spawn(fetch_with_retry(
+                    snapshot_fetch = Some(AbortOnDropHandle::new(tokio::spawn(fetch_with_retry(
                         site.clone(), snapshot_paths.clone(), client_commands.clone(), snapshot_semaphore.clone(),
                         Arc::clone(&app_state),
-                    )));
+                    ))));
                 }
                 if let Some(entry) = notification {
                     snapshot.upsert_record(entry.clone());
