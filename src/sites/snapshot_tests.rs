@@ -272,3 +272,22 @@ async fn disconnect_cancels_snapshot_fetch() {
     worker.close().await;
     assert!(request.responses.is_closed());
 }
+
+#[tokio::test]
+async fn dir_response_with_incomplete_method_info_sets_site_online() {
+    let mut worker = Worker::new().await;
+    let ClientCommand::RpcCall { request, response_sender, .. } = timeout(Duration::from_secs(12), worker.commands.next())
+        .await
+        .unwrap()
+        .unwrap() else {
+            panic!("Expected dir call");
+        };
+    assert_eq!(request.shv_path(), Some("shv/site"));
+    assert_eq!(request.method(), Some("dir"));
+    PendingSnapshot { request, responses: response_sender }
+        .respond(RpcValue::from_cpon(r#"[{"name":"test"}]"#).unwrap());
+    worker.signal("onlinestatuschng", 2.into()).await;
+    let request = worker.snapshot_request().await;
+    request.respond(shvproto::List::new().into());
+    worker.close().await;
+}

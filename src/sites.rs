@@ -6,7 +6,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::stream::{FusedStream, FuturesUnordered};
 use futures::StreamExt;
 use log::{debug, error, warn};
-use shvclient::clientapi::{CallRpcMethodErrorKind, RpcCall, RpcCallDirExists, RpcCallLsList, Subscriber};
+use shvclient::clientapi::{CallRpcMethodErrorKind, RpcCall, RpcCallLsList, Subscriber};
 use shvclient::clientnode::{METH_DIR, SIG_CHNG};
 use shvclient::{ClientCommandSender, ClientEvent, ClientEventsReceiver};
 use shvproto::{DateTime, RpcValue};
@@ -498,7 +498,7 @@ fn online_status_worker(
                 // Timeout elapsed
                 Err(_) => {
                     debug!(target: "OnlineStatus", "[{site}] Timer expired, checking the site status by an RPC call");
-                    let dir_result = RpcCallDirExists::new(&join_path!("shv", &site), METH_DIR)
+                    let dir_result: Result<RpcValue, _> = RpcCall::new(&join_path!("shv", &site), METH_DIR)
                         .timeout(ONLINE_TIMER)
                         .exec(&client_commands)
                         .await;
