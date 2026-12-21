@@ -889,7 +889,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "historyprovider"
-version = "4.1.10"
+version = "4.1.11"
 dependencies = [
  "async-broadcast",
  "async-compression",
@@ -1768,9 +1768,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shvclient"
-version = "13.0.3"
+version = "13.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94cbe7250605d0f3d1ebc3b44cc32aeb8f6cfbe097bdffc4594b66b612ba439b"
+checksum = "d100a1b923ffd866b1b1e5290106a32db8ae7518e1bd03d53ae440a7bd3a32de"
 dependencies = [
  "async-broadcast",
  "async-trait",
@@ -1792,9 +1792,9 @@ dependencies = [
 
 [[package]]
 name = "shvproto"
-version = "8.1.0"
+version = "8.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a24414142559e4a9bacafe9b689255131edc690f19ce0a44947fe6ac174fbadf"
+checksum = "65dedf8e339e475fa1e75ffe2c65f41a301be1072f32ed9c53599f9a170294fe"
 dependencies = [
  "chrono",
  "const_format",
@@ -2229,9 +2229,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
